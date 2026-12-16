@@ -1,0 +1,59 @@
+name: Check doctor availability
+
+on:
+  schedule:
+    - cron: "37 2 * * *" # 02:37 UTC = 8:07 AM Sri Lanka
+  workflow_dispatch:
+    inputs:
+      force_browser:
+        description: Skip the API and test the headless browser fallback
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write # for the keepalive step
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+      VERIFY_SMTP: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Check via API
+        id: api
+        if: ${{ !inputs.force_browser }}
+        run: |
+          code=0
+          python check.py || code=$?
+          if [ "$code" -eq 3 ]; then
+            echo "blocked=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$code"
+          fi
+
+      - name: Check via headless browser
+        if: ${{ inputs.force_browser || steps.api.outputs.blocked == 'true' }}
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+          python check.py --browser
+
+      # GitHub disables schedules in public repos after 60 days without activity.
+      - name: Keep the schedule enabled
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable check.yml --repo "$GITHUB_REPOSITORY"
