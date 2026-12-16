@@ -8,7 +8,9 @@ import os
 import smtplib
 import sys
 import urllib.request
+from datetime import datetime
 from email.message import EmailMessage
+from html import escape
 
 API_URL = "https://www.doc.lk/api/doctor-sessions"
 PAGE_URL = (
@@ -17,6 +19,9 @@ PAGE_URL = (
 )
 PAYLOAD = {"hospital_doctor_id": 5555}
 SMTP_VARS = ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "ALERT_EMAIL")
+
+FONT = "font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"
+INK, MUTED, LINE, BLUE, TINT = "#17212b", "#5f6b76", "#dfe4ea", "#1d4ed8", "#eaf0fd"
 
 
 def fetch_api():
@@ -70,20 +75,82 @@ def parse(data):
     return body["doctor"]["displayname"], body["hospital"]["name"], sessions
 
 
+def html_card(when, count):
+    time = when.strftime("%I:%M %p").lstrip("0")
+    return (
+        '<td width="50%" valign="top" style="padding:4px;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="border:1px solid {LINE};border-radius:10px;border-collapse:separate;">'
+        f'<tr><td style="{FONT}padding:10px 12px;color:{INK};">'
+        f'<div style="font-size:16px;font-weight:700;line-height:22px;">{when:%a} {when.day} {when:%b}</div>'
+        f'<div style="font-size:13px;line-height:18px;color:{MUTED};">{time}</div></td></tr>'
+        f'<tr><td style="{FONT}padding:7px 12px;background:{TINT};border-radius:0 0 9px 9px;'
+        f'font-size:13px;line-height:18px;color:{BLUE};">'
+        f'<span style="font-size:18px;font-weight:700;">{count}</span> booked</td></tr></table></td>'
+    )
+
+
+def html_body(doctor, hospital, specializations, rows):
+    """Two session cards per row, grouped by month. Inline styles for mail apps."""
+    months = {}
+    for when, count in rows:
+        months.setdefault(f"{when:%B %Y}", []).append(html_card(when, count))
+
+    blocks = ""
+    for month, cards in months.items():
+        if len(cards) % 2:
+            cards.append('<td width="50%"></td>')
+        table = "".join(f"<tr>{cards[i]}{cards[i + 1]}</tr>" for i in range(0, len(cards), 2))
+        blocks += (
+            f'<div style="font-size:14px;font-weight:700;padding:18px 4px 4px;">{month}</div>'
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            f'style="table-layout:fixed;">{table}</table>'
+        )
+
+    title = f"{len(rows)} session{'' if len(rows) == 1 else 's'} open"
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="color-scheme" content="light"></head>'
+        '<body style="margin:0;padding:0;background:#eef1f4;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef1f4;">'
+        '<tr><td align="center" style="padding:20px 10px;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'style="max-width:460px;background:#ffffff;border-radius:12px;">'
+        f'<tr><td style="{FONT}padding:22px 16px;color:{INK};"><div style="padding:0 4px;">'
+        f'<div style="font-size:22px;font-weight:700;line-height:28px;">{title}</div>'
+        f'<div style="font-size:14px;line-height:21px;color:{MUTED};padding:4px 0 16px;">'
+        f'Dr. {escape(doctor.title())}<br>{escape(specializations)}, {escape(hospital)}</div>'
+        f'<a href="{escape(PAGE_URL)}" style="display:block;background:{BLUE};color:#ffffff;'
+        'text-decoration:none;text-align:center;font-size:16px;font-weight:700;padding:14px;'
+        'border-radius:8px;">Book on doc.lk</a></div>'
+        f"{blocks}</td></tr></table></td></tr></table></body></html>"
+    )
+
+
 def build_email(doctor, hospital, open_sessions):
-    lines = [f"{doctor} has sessions open for booking at {hospital}:", ""]
+    rows = sorted(
+        (datetime.fromisoformat(session["sessionAt"]), session.get("activePatients", "?"))
+        for _, session in open_sessions
+    )
+    specializations = ", ".join(dict.fromkeys(name for name, _ in open_sessions))
+    first = rows[0][0]
+
+    lines = [f"Dr. {doctor.title()} has sessions open for booking at {hospital}:", ""]
     lines += [
-        f"- {session['sessionAt']} (Sri Lanka time), {specialization}, "
-        f"{session.get('activePatients', '?')} patients booked"
-        for specialization, session in open_sessions
+        f"- {when:%a} {when.day} {when:%b %Y}, {when:%H:%M} (Sri Lanka time), {count} booked"
+        for when, count in rows
     ]
     lines += ["", f"Book here: {PAGE_URL}"]
 
     message = EmailMessage()
-    message["Subject"] = f"Booking open: {doctor} ({len(open_sessions)} session(s))"
+    message["Subject"] = f"Booking open: Dr. {doctor.title()}, from {first.day} {first:%b}"
     message["From"] = os.environ["SMTP_USER"]
     message["To"] = os.environ["ALERT_EMAIL"]
+    if os.environ.get("CC_EMAIL"):  # optional; comma-separate several addresses
+        message["Cc"] = os.environ["CC_EMAIL"]
     message.set_content("\n".join(lines))
+    message.add_alternative(html_body(doctor, hospital, specializations, rows), subtype="html")
     return message
 
 
