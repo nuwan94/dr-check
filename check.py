@@ -1,4 +1,4 @@
-"""Email an alert when a doc.lk doctor session is open for booking.
+"""Email an alert when Dr. Attanayake has a session open for booking near Gampaha.
 
 Exit codes: 0 = checked, 3 = API unreachable (retry with --browser), 1 = other error.
 """
@@ -8,26 +8,41 @@ import os
 import smtplib
 import sys
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from html import escape
 
 API_URL = "https://www.doc.lk/api/doctor-sessions"
-PAGE_URL = (
-    "https://www.doc.lk/channel/5555?doctor=A.M.+DEEPAL+K.+ATTANAYAKE"
-    "&hospital=74&specialization=0&date="
-)
-PAYLOAD = {"hospital_doctor_id": 5555}
+DOCTOR = "A.M. DEEPAL K. ATTANAYAKE"
+# (hospital id, hospital_doctor_id) for each hospital to check.
+HOSPITALS = [(74, 5555), (322, 30382), (169, 15289), (337, 30415)]
+WINDOW_DAYS = 30  # only sessions this many days ahead count
+SLOTS_PER_HOSPITAL = 3  # slots shown per hospital in the email
 SMTP_VARS = ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "ALERT_EMAIL")
 
 FONT = "font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"
 INK, MUTED, LINE, BLUE, TINT = "#17212b", "#5f6b76", "#dfe4ea", "#1d4ed8", "#eaf0fd"
 
 
-def fetch_api():
+def page_url(hospital_id, hospital_doctor_id):
+    return (
+        f"https://www.doc.lk/channel/{hospital_doctor_id}?doctor={DOCTOR.replace(' ', '+')}"
+        f"&hospital={hospital_id}&specialization=0&date="
+    )
+
+
+def payload(hospital_id, hospital_doctor_id):
+    return {
+        "hospital_doctor_id": str(hospital_doctor_id),
+        "hospital": str(hospital_id),
+        "consultation_mode": "physical",
+    }
+
+
+def fetch_api(hospital_id, hospital_doctor_id):
     request = urllib.request.Request(
         API_URL,
-        data=json.dumps(PAYLOAD).encode(),
+        data=json.dumps(payload(hospital_id, hospital_doctor_id)).encode(),
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -38,76 +53,123 @@ def fetch_api():
         return json.load(response)
 
 
-def fetch_browser():
-    """Call the API from inside the doctor's page in headless Chromium."""
+def browser_fetcher():
+    """Return (fetch, close): fetch calls the API from inside a doc.lk page in headless Chromium."""
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        try:
-            page = browser.new_page()
-            page.goto(PAGE_URL, wait_until="domcontentloaded", timeout=60_000)
-            return page.evaluate(
-                """async ([url, payload]) => {
-                    const response = await fetch(url, {
-                        method: "POST",
-                        headers: {"Content-Type": "application/json", "Accept": "application/json"},
-                        body: JSON.stringify(payload),
-                    });
-                    if (!response.ok) throw new Error("HTTP " + response.status);
-                    return response.json();
-                }""",
-                [API_URL, PAYLOAD],
-            )
-        finally:
-            browser.close()
+    playwright = sync_playwright().start()
+    browser = playwright.chromium.launch()
+    page = browser.new_page()
+    page.goto(page_url(*HOSPITALS[0]), wait_until="domcontentloaded", timeout=60_000)
+
+    def fetch(hospital_id, hospital_doctor_id):
+        return page.evaluate(
+            """async ([url, payload]) => {
+                const response = await fetch(url, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json", "Accept": "application/json"},
+                    body: JSON.stringify(payload),
+                });
+                if (!response.ok) throw new Error("HTTP " + response.status);
+                return response.json();
+            }""",
+            [API_URL, payload(hospital_id, hospital_doctor_id)],
+        )
+
+    def close():
+        browser.close()
+        playwright.stop()
+
+    return fetch, close
 
 
-def parse(data):
-    """Return (doctor, hospital, all sessions as (specialization, session))."""
+def parse(data, hospital_id, hospital_doctor_id):
+    """Return one hospital's sessions, sorted by time."""
     body = data["response"]
     # An empty schedule may come back as [] rather than {}.
     sessions = [
-        (specialization, session)
+        {
+            "when": datetime.fromisoformat(session["sessionAt"]),
+            "specialization": specialization,
+            "booked": session.get("activePatients", "?"),
+            "can_book": session.get("canBook") is True,
+        }
         for specialization, items in (body["sessions"] or {}).items()
         for session in items
     ]
-    return body["doctor"]["displayname"], body["hospital"]["name"], sessions
+    sessions.sort(key=lambda s: s["when"])
+    return {
+        "name": body["hospital"]["name"],
+        "url": page_url(hospital_id, hospital_doctor_id),
+        "sessions": sessions,
+    }
 
 
-def html_card(when, count):
-    time = when.strftime("%I:%M %p").lstrip("0")
+def open_hospitals(hospitals, now):
+    """Keep bookable sessions inside the window; sort hospitals by their earliest one."""
+    end = now + timedelta(days=WINDOW_DAYS)
+    result = []
+    for hospital in hospitals:
+        slots = [s for s in hospital["sessions"] if s["can_book"] and s["when"] <= end]
+        if slots:
+            result.append({**hospital, "slots": slots})
+    result.sort(key=lambda h: h["slots"][0]["when"])
+    return result
+
+
+def clock(when):
+    return when.strftime("%I:%M %p").lstrip("0")
+
+
+def html_card(slot):
+    when = slot["when"]
     return (
         '<td width="50%" valign="top" style="padding:4px;">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         f'style="border:1px solid {LINE};border-radius:10px;border-collapse:separate;">'
         f'<tr><td style="{FONT}padding:10px 12px;color:{INK};">'
         f'<div style="font-size:16px;font-weight:700;line-height:22px;">{when:%a} {when.day} {when:%b}</div>'
-        f'<div style="font-size:13px;line-height:18px;color:{MUTED};">{time}</div></td></tr>'
+        f'<div style="font-size:13px;line-height:18px;color:{MUTED};">{clock(when)}</div></td></tr>'
         f'<tr><td style="{FONT}padding:7px 12px;background:{TINT};border-radius:0 0 9px 9px;'
         f'font-size:13px;line-height:18px;color:{BLUE};">'
-        f'<span style="font-size:18px;font-weight:700;">{count}</span> booked</td></tr></table></td>'
+        f'<span style="font-size:18px;font-weight:700;">{slot["booked"]}</span> booked</td></tr></table></td>'
     )
 
 
-def html_body(doctor, hospital, specializations, rows):
-    """Two session cards per row, grouped by month. Inline styles for mail apps."""
-    months = {}
-    for when, count in rows:
-        months.setdefault(f"{when:%B %Y}", []).append(html_card(when, count))
+def html_section(hospital):
+    shown = hospital["slots"][:SLOTS_PER_HOSPITAL]
+    more = len(hospital["slots"]) - len(shown)
+    specializations = ", ".join(dict.fromkeys(s["specialization"] for s in shown))
+    cards = [html_card(s) for s in shown]
+    if len(cards) % 2:
+        cards.append('<td width="50%"></td>')
+    rows = "".join(f"<tr>{cards[i]}{cards[i + 1]}</tr>" for i in range(0, len(cards), 2))
+    more_line = (
+        f'<div style="{FONT}font-size:13px;color:{MUTED};padding:2px 4px 0;">+{more} more on doc.lk</div>'
+        if more
+        else ""
+    )
+    return (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:20px;">'
+        f'<tr><td style="{FONT}padding:0 4px 6px;color:{INK};">'
+        f'<div style="font-size:15px;font-weight:700;line-height:21px;">{escape(hospital["name"])}</div>'
+        f'<div style="font-size:13px;line-height:18px;color:{MUTED};">{escape(specializations)}</div></td>'
+        '<td align="right" valign="top" style="padding:0 4px 6px;white-space:nowrap;">'
+        f'<a href="{escape(hospital["url"])}" style="{FONT}display:inline-block;background:{BLUE};color:#ffffff;'
+        'text-decoration:none;font-size:14px;font-weight:700;padding:7px 14px;border-radius:8px;">Book</a></td></tr></table>'
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed;">{rows}</table>'
+        f"{more_line}"
+    )
 
-    blocks = ""
-    for month, cards in months.items():
-        if len(cards) % 2:
-            cards.append('<td width="50%"></td>')
-        table = "".join(f"<tr>{cards[i]}{cards[i + 1]}</tr>" for i in range(0, len(cards), 2))
-        blocks += (
-            f'<div style="font-size:14px;font-weight:700;padding:18px 4px 4px;">{month}</div>'
-            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            f'style="table-layout:fixed;">{table}</table>'
-        )
 
-    title = f"{len(rows)} session{'' if len(rows) == 1 else 's'} open"
+def html_body(hospitals, failed):
+    count = len(hospitals)
+    note = (
+        f'<div style="{FONT}font-size:12px;line-height:18px;color:{MUTED};padding:20px 4px 0;">'
+        f'Could not check: {escape(", ".join(failed))}.</div>'
+        if failed
+        else ""
+    )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -118,39 +180,42 @@ def html_body(doctor, hospital, specializations, rows):
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         'style="max-width:460px;background:#ffffff;border-radius:12px;">'
         f'<tr><td style="{FONT}padding:22px 16px;color:{INK};"><div style="padding:0 4px;">'
-        f'<div style="font-size:22px;font-weight:700;line-height:28px;">{title}</div>'
-        f'<div style="font-size:14px;line-height:21px;color:{MUTED};padding:4px 0 16px;">'
-        f'Dr. {escape(doctor.title())}<br>{escape(specializations)}, {escape(hospital)}</div>'
-        f'<a href="{escape(PAGE_URL)}" style="display:block;background:{BLUE};color:#ffffff;'
-        'text-decoration:none;text-align:center;font-size:16px;font-weight:700;padding:14px;'
-        'border-radius:8px;">Book on doc.lk</a></div>'
-        f"{blocks}</td></tr></table></td></tr></table></body></html>"
+        '<div style="font-size:22px;font-weight:700;line-height:28px;">'
+        f'Booking open at {count} hospital{"" if count == 1 else "s"}</div>'
+        f'<div style="font-size:14px;line-height:21px;color:{MUTED};padding-top:4px;">'
+        f"Dr. {escape(DOCTOR.title())}<br>Next {WINDOW_DAYS} days, earliest visit first</div></div>"
+        f'{"".join(html_section(h) for h in hospitals)}{note}</td></tr></table></td></tr></table></body></html>'
     )
 
 
-def build_email(doctor, hospital, open_sessions):
-    rows = sorted(
-        (datetime.fromisoformat(session["sessionAt"]), session.get("activePatients", "?"))
-        for _, session in open_sessions
-    )
-    specializations = ", ".join(dict.fromkeys(name for name, _ in open_sessions))
-    first = rows[0][0]
+def text_body(hospitals, failed):
+    lines = [f"Dr. {DOCTOR.title()}: sessions open in the next {WINDOW_DAYS} days", ""]
+    for hospital in hospitals:
+        lines.append(hospital["name"])
+        for slot in hospital["slots"][:SLOTS_PER_HOSPITAL]:
+            when = slot["when"]
+            lines.append(
+                f"- {when:%a} {when.day} {when:%b %Y}, {when:%H:%M} (Sri Lanka time), {slot['booked']} booked"
+            )
+        more = len(hospital["slots"]) - SLOTS_PER_HOSPITAL
+        if more > 0:
+            lines.append(f"- +{more} more on doc.lk")
+        lines += [f"Book: {hospital['url']}", ""]
+    if failed:
+        lines.append(f"Could not check: {', '.join(failed)}.")
+    return "\n".join(lines).strip()
 
-    lines = [f"Dr. {doctor.title()} has sessions open for booking at {hospital}:", ""]
-    lines += [
-        f"- {when:%a} {when.day} {when:%b %Y}, {when:%H:%M} (Sri Lanka time), {count} booked"
-        for when, count in rows
-    ]
-    lines += ["", f"Book here: {PAGE_URL}"]
 
+def build_email(hospitals, failed=()):
+    first = hospitals[0]["slots"][0]["when"]
     message = EmailMessage()
-    message["Subject"] = f"Booking open: Dr. {doctor.title()}, from {first.day} {first:%b}"
+    message["Subject"] = f"Booking open: Dr. {DOCTOR.title()}, from {first.day} {first:%b}"
     message["From"] = os.environ["SMTP_USER"]
     message["To"] = os.environ["ALERT_EMAIL"]
     if os.environ.get("CC_EMAIL"):  # optional; comma-separate several addresses
         message["Cc"] = os.environ["CC_EMAIL"]
-    message.set_content("\n".join(lines))
-    message.add_alternative(html_body(doctor, hospital, specializations, rows), subtype="html")
+    message.set_content(text_body(hospitals, failed))
+    message.add_alternative(html_body(hospitals, failed), subtype="html")
     return message
 
 
@@ -168,25 +233,48 @@ def smtp_login():
     return server
 
 
+def collect(fetch):
+    """Fetch every hospital; a failing one is skipped and reported."""
+    hospitals, failed = [], []
+    for hospital_id, hospital_doctor_id in HOSPITALS:
+        try:
+            hospitals.append(parse(fetch(hospital_id, hospital_doctor_id), hospital_id, hospital_doctor_id))
+        except Exception as error:
+            print(f"Could not read hospital {hospital_id}: {error!r}", file=sys.stderr)
+            failed.append(f"hospital {hospital_id}")
+    return hospitals, failed
+
+
 def main():
-    fetch = fetch_browser if "--browser" in sys.argv else fetch_api
+    use_browser = "--browser" in sys.argv
+    close = None
     try:
-        doctor, hospital, sessions = parse(fetch())
+        if use_browser:
+            fetch, close = browser_fetcher()
+        else:
+            fetch = fetch_api
+        hospitals, failed = collect(fetch)
     except Exception as error:
-        print(f"Could not read the schedule: {error!r}", file=sys.stderr)
-        return 1 if "--browser" in sys.argv else 3
+        print(f"Could not start the browser: {error!r}", file=sys.stderr)
+        return 1
+    finally:
+        if close:
+            close()
 
-    open_sessions = [item for item in sessions if item[1].get("canBook") is True]
-    print(f"{doctor} at {hospital}: {len(sessions)} session(s), {len(open_sessions)} open")
-    for specialization, session in sessions:
-        print(
-            f"  {session.get('sessionAt')} status={session.get('status')} "
-            f"canBook={session.get('canBook')} ({specialization})"
-        )
+    if not hospitals:
+        return 1 if use_browser else 3
 
-    if open_sessions:
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None)
+    for hospital in hospitals:
+        print(f"{hospital['name']}: {len(hospital['sessions'])} session(s)")
+        for s in hospital["sessions"]:
+            print(f"  {s['when']} canBook={s['can_book']} booked={s['booked']} ({s['specialization']})")
+
+    to_send = open_hospitals(hospitals, now)
+    print(f"{len(to_send)} hospital(s) with sessions open in the next {WINDOW_DAYS} days")
+    if to_send:
         with smtp_login() as server:
-            server.send_message(build_email(doctor, hospital, open_sessions))
+            server.send_message(build_email(to_send, failed))
         print("Alert email sent.")
     elif os.environ.get("VERIFY_SMTP") == "true":
         # Manual runs prove the secrets work without sending anything.
